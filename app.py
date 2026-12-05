@@ -1,5 +1,6 @@
 
 import os
+import re
 import json
 import secrets
 from io import BytesIO
@@ -16,7 +17,12 @@ from openpyxl import load_workbook
 
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", secrets.token_hex(32))
+
+secret_key = os.environ.get("SECRET_KEY")
+if not secret_key:
+    raise RuntimeError("Heroku Config Vars mein SECRET_KEY set karein.")
+
+app.secret_key = secret_key
 
 uri = os.environ.get("DATABASE_URL", "sqlite:///portal.db")
 
@@ -36,6 +42,7 @@ ALLOWED = {
         "SOURCE_ALLOWED_HOSTS",
         "quizard-beta-v1-o-a0a22711dc92.herokuapp.com"
     ).split(",")
+    if x.strip()
 }
 
 
@@ -67,7 +74,7 @@ class Question(db.Model):
 
     @property
     def options(self):
-        return json.loads(self.options_json)
+        return json.loads(self.options_json or "[]")
 
 
 class Attempt(db.Model):
@@ -87,144 +94,248 @@ def is_admin():
     return bool(session.get("admin"))
 
 
+def normalize_answer(answer, options):
+    if answer is None:
+        return None
+
+    if isinstance(answer, int):
+        if 0 <= answer < len(options):
+            return answer
+        if 1 <= answer <= len(options):
+            return answer - 1
+        return None
+
+    answer = str(answer).strip()
+
+    if len(answer) == 1 and answer.upper() in "ABCD":
+        idx = ord(answer.upper()) - 65
+        return idx if idx < len(options) else None
+
+    if answer in options:
+        return options.index(answer)
+
+    return None
+
+
+def extract_options(raw):
+    if not isinstance(raw, list):
+        return []
+
+    values = []
+
+    for option in raw:
+        if isinstance(option, dict):
+            value = next(
+                (
+                    option.get(k)
+                    for k in ("text", "value", "content", "option")
+                    if option.get(k) is not None
+                ),
+                None
+            )
+        else:
+            value = option
+
+        if value is None:
+            return []
+
+        values.append(str(value).strip())
+
+    return values
+
+
 def parse_public_json(html):
     soup = BeautifulSoup(html, "html.parser")
     roots = []
 
-    for s in soup.find_all("script"):
-        raw = (s.string or s.get_text() or "").strip()
+    def add_json(raw):
+        if not raw:
+            return
+
+        try:
+            roots.append(json.loads(raw))
+        except Exception:
+            pass
+
+    for script in soup.find_all("script"):
+        raw = (script.string or script.get_text() or "").strip()
+        script_type = (script.get("type") or "").lower()
+        script_id = (script.get("id") or "").lower()
 
         if raw.startswith("{") or raw.startswith("["):
-            try:
-                roots.append(json.loads(raw))
-            except Exception:
-                pass
+            add_json(raw)
+
+        if script_id == "__next_data__":
+            add_json(raw)
+
+        if "json" in script_type:
+            add_json(raw)
+
+        # Public JavaScript variable assignments
+        for match in re.finditer(r'=\s*([\{\[])', raw):
+            start = match.start(1)
+            opening = raw[start]
+            closing = "}" if opening == "{" else "]"
+
+            depth = 0
+            in_string = False
+            escaped = False
+
+            for pos in range(start, len(raw)):
+                ch = raw[pos]
+
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_string = False
+                    continue
+
+                if ch == '"':
+                    in_string = True
+                elif ch == opening:
+                    depth += 1
+                elif ch == closing:
+                    depth -= 1
+
+                    if depth == 0:
+                        add_json(raw[start:pos + 1])
+                        break
+
+    # Public JSON data attributes
+    for tag in soup.find_all(True):
+        for key in (
+            "data-props",
+            "data-state",
+            "data-page",
+            "data-questions"
+        ):
+            if tag.has_attr(key):
+                add_json(tag.get(key))
 
     found = []
     seen = set()
 
-    def walk(x):
-        if isinstance(x, dict):
-            q = next(
+    def walk(obj, depth=0):
+        if depth > 20:
+            return
+
+        if isinstance(obj, dict):
+            question = next(
                 (
-                    x.get(k)
+                    obj.get(k)
                     for k in (
                         "question",
                         "question_text",
-                        "text",
-                        "content"
+                        "questionText",
+                        "questionHtml",
+                        "question_title"
                     )
-                    if isinstance(x.get(k), str)
+                    if isinstance(obj.get(k), str)
+                    and obj.get(k).strip()
                 ),
                 None
             )
 
-            opts = next(
+            raw_options = next(
                 (
-                    x.get(k)
-                    for k in ("options", "choices")
-                    if isinstance(x.get(k), list)
+                    obj.get(k)
+                    for k in (
+                        "options",
+                        "choices",
+                        "answers"
+                    )
+                    if isinstance(obj.get(k), list)
                 ),
                 None
             )
 
-            if q and opts and len(opts) >= 2:
-                vals = [
-                    str(
-                        o.get("text", o.get("value", ""))
-                    ) if isinstance(o, dict) else str(o)
-                    for o in opts
-                ]
+            if question and raw_options:
+                options = extract_options(raw_options)
 
-                if q not in seen:
-                    seen.add(q)
+                if len(options) >= 2:
+                    signature = question.strip()
 
-                    a = next(
-                        (
-                            x.get(k)
-                            for k in (
-                                "correct_index",
-                                "correct_answer",
-                                "correctAnswer",
-                                "answer",
-                                "correct_option"
-                            )
-                            if x.get(k) is not None
-                        ),
-                        None
-                    )
+                    if signature not in seen:
+                        seen.add(signature)
 
-                    idx = None
+                        answer = next(
+                            (
+                                obj.get(k)
+                                for k in (
+                                    "correct_index",
+                                    "correct_answer",
+                                    "correctAnswer",
+                                    "answer",
+                                    "correct_option"
+                                )
+                                if obj.get(k) is not None
+                            ),
+                            None
+                        )
 
-                    if isinstance(a, int):
-                        idx = (
-                            a if 0 <= a < len(vals)
-                            else (
-                                a - 1
-                                if 1 <= a <= len(vals)
-                                else None
+                        section = obj.get(
+                            "subject",
+                            obj.get(
+                                "section",
+                                obj.get("subjectName", "General")
                             )
                         )
 
-                    elif isinstance(a, str):
-                        if a.upper() in "ABCDE" and len(a) == 1:
-                            idx = ord(a.upper()) - 65
-                        elif a in vals:
-                            idx = vals.index(a)
+                        found.append({
+                            "q": question.strip(),
+                            "opts": options,
+                            "idx": normalize_answer(answer, options),
+                            "section": str(section)[:40]
+                        })
 
-                    found.append({
-                        "q": q,
-                        "opts": vals,
-                        "idx": idx,
-                        "section": str(
-                            x.get(
-                                "subject",
-                                x.get("section", "General")
-                            )
-                        )[:40]
-                    })
+            for value in obj.values():
+                walk(value, depth + 1)
 
-            for v in x.values():
-                walk(v)
+        elif isinstance(obj, list):
+            for value in obj:
+                walk(value, depth + 1)
 
-        elif isinstance(x, list):
-            for v in x:
-                walk(v)
-
-    for r in roots:
-        walk(r)
+    for root in roots:
+        walk(root)
 
     return found
 
 
 def import_url(url):
-    p = urlparse(url)
+    parsed = urlparse(url)
 
     if (
-        p.scheme != "https"
-        or not p.hostname
-        or p.hostname.lower() not in ALLOWED
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.hostname.lower() not in ALLOWED
     ):
         raise ValueError(
             "Only approved HTTPS source host is allowed."
         )
 
-    r = requests.get(
+    response = requests.get(
         url,
-        timeout=20,
-        headers={"User-Agent": "SumitTestPortal/1.0"}
+        timeout=25,
+        headers={
+            "User-Agent": "Mozilla/5.0 SumitTestPortal/1.0",
+            "Accept": "text/html,application/json"
+        }
     )
-    r.raise_for_status()
 
-    qs = parse_public_json(r.text)
+    response.raise_for_status()
 
-    if not qs:
+    questions = parse_public_json(response.text)
+
+    if not questions:
         raise ValueError(
-            "Public page HTML mein structured Questions/Options "
-            "nahi mile. Authorized export/JSON required."
+            "Page ke public HTML mein questions ka structured data "
+            "nahi mila. Authorized JSON/export required."
         )
 
-    return qs
+    return questions
 
 
 @app.route("/")
@@ -238,10 +349,10 @@ def home():
 @app.route("/admin", methods=["GET", "POST"])
 def admin():
     if request.method == "POST":
-        pw = request.form.get("password", "")
+        password = request.form.get("password", "")
         expected = os.environ.get("ADMIN_PASSWORD", "")
 
-        if expected and secrets.compare_digest(pw, expected):
+        if expected and secrets.compare_digest(password, expected):
             session["admin"] = True
             return redirect(url_for("admin"))
 
@@ -267,11 +378,11 @@ def create_test():
         flash("Test title required")
         return redirect(url_for("admin"))
 
-    t = Test(title=title, source_url="Manual entry")
-    db.session.add(t)
+    test = Test(title=title, source_url="Manual entry")
+    db.session.add(test)
     db.session.commit()
 
-    flash("Test created. Ab neeche questions add karein.")
+    flash("Test created.")
     return redirect(url_for("admin"))
 
 
@@ -283,26 +394,20 @@ def add_question(tid):
     Test.query.get_or_404(tid)
 
     try:
-        qtext = request.form.get("question", "").strip()
+        question = request.form.get("question", "").strip()
 
-        opts = [
+        options = [
             request.form.get("option_" + x, "").strip()
             for x in "abcd"
         ]
 
-        answer = request.form.get(
-            "answer", ""
-        ).strip().upper()
+        answer = request.form.get("answer", "").strip().upper()
 
-        if not qtext or any(not x for x in opts):
-            raise ValueError(
-                "Question aur chaaro options bharna zaroori hai."
-            )
+        if not question or any(not x for x in options):
+            raise ValueError("Question aur chaaro options zaroori hain.")
 
-        if answer not in "ABCD" or len(answer) != 1:
-            raise ValueError(
-                "Correct answer A, B, C ya D select karein."
-            )
+        if answer not in ("A", "B", "C", "D"):
+            raise ValueError("Correct answer A/B/C/D select karein.")
 
         number = (
             db.session.query(db.func.max(Question.number))
@@ -314,24 +419,20 @@ def add_question(tid):
             Question(
                 test_id=tid,
                 number=number,
-                text=qtext,
-                options_json=json.dumps(
-                    opts,
-                    ensure_ascii=False
-                ),
+                text=question,
+                options_json=json.dumps(options, ensure_ascii=False),
                 correct_index=ord(answer) - 65,
-                section=request.form.get(
-                    "section", "General"
-                ).strip() or "General"
+                section=request.form.get("section", "General").strip()
+                or "General"
             )
         )
 
         db.session.commit()
         flash("Question add ho gaya.")
 
-    except Exception as e:
+    except Exception as error:
         db.session.rollback()
-        flash(str(e))
+        flash(str(error))
 
     return redirect(url_for("admin"))
 
@@ -344,23 +445,27 @@ def import_excel(tid):
     Test.query.get_or_404(tid)
 
     try:
-        f = request.files.get("file")
+        file = request.files.get("file")
 
-        if not f or not f.filename.lower().endswith(".xlsx"):
+        if not file or not file.filename.lower().endswith(".xlsx"):
             raise ValueError(".xlsx Excel file upload karein.")
 
-        wb = load_workbook(
-            BytesIO(f.read()),
+        workbook = load_workbook(
+            BytesIO(file.read()),
             read_only=True,
             data_only=True
         )
 
-        ws = wb.active
-        rows = ws.iter_rows(values_only=True)
+        worksheet = workbook.active
+        rows = worksheet.iter_rows(values_only=True)
+        headers = next(rows, None)
+
+        if not headers:
+            raise ValueError("Excel file empty hai.")
 
         headers = [
             str(x or "").strip().lower().replace(" ", "_")
-            for x in next(rows)
+            for x in headers
         ]
 
         aliases = {
@@ -380,25 +485,21 @@ def import_excel(tid):
             "subject": "section"
         }
 
-        cols = {
+        columns = {
             aliases[h]: i
             for i, h in enumerate(headers)
             if h in aliases
         }
 
-        needed = [
-            "question",
-            "option_a",
-            "option_b",
-            "option_c",
-            "option_d",
-            "answer"
+        required = [
+            "question", "option_a", "option_b",
+            "option_c", "option_d", "answer"
         ]
 
-        if any(k not in cols for k in needed):
+        if any(k not in columns for k in required):
             raise ValueError(
-                "Excel headers: question, option_a, option_b, "
-                "option_c, option_d, answer (optional: section)"
+                "Headers: question, option_a, option_b, "
+                "option_c, option_d, answer"
             )
 
         number = (
@@ -410,48 +511,44 @@ def import_excel(tid):
         count = 0
 
         for row in rows:
-            def val(k):
-                return str(row[cols[k]] or "").strip()
+            def value(key):
+                index = columns[key]
+                return str(row[index] or "").strip()
 
-            qtext = val("question")
-            opts = [val("option_" + x) for x in "abcd"]
-            ans = val("answer").upper()
+            question = value("question")
+            options = [value("option_" + x) for x in "abcd"]
+            answer = value("answer").upper()
 
-            if not qtext:
+            if not question:
                 continue
 
-            if any(not x for x in opts) or ans not in (
-                "A", "B", "C", "D", "1", "2", "3", "4"
-            ):
-                raise ValueError(
-                    "Excel row mein options ya answer galat hai: "
-                    + qtext[:60]
-                )
+            if any(not x for x in options):
+                raise ValueError("Excel options missing: " + question[:50])
 
-            idx = (
-                ord(ans) - 65
-                if ans in "ABCD" and len(ans) == 1
-                else int(ans) - 1
+            if answer not in ("A", "B", "C", "D", "1", "2", "3", "4"):
+                raise ValueError("Invalid answer: " + question[:50])
+
+            index = (
+                ord(answer) - 65
+                if answer in ("A", "B", "C", "D")
+                else int(answer) - 1
+            )
+
+            section = (
+                value("section")
+                if "section" in columns
+                else "General"
             )
 
             number += 1
-
-            section = (
-                val("section")
-                if "section" in cols
-                else "General"
-            )
 
             db.session.add(
                 Question(
                     test_id=tid,
                     number=number,
-                    text=qtext,
-                    options_json=json.dumps(
-                        opts,
-                        ensure_ascii=False
-                    ),
-                    correct_index=idx,
+                    text=question,
+                    options_json=json.dumps(options, ensure_ascii=False),
+                    correct_index=index,
                     section=section or "General"
                 )
             )
@@ -459,14 +556,14 @@ def import_excel(tid):
             count += 1
 
         if not count:
-            raise ValueError("Excel mein koi question nahi mila.")
+            raise ValueError("Excel mein questions nahi mile.")
 
         db.session.commit()
         flash(f"{count} questions Excel se import ho gaye.")
 
-    except Exception as e:
+    except Exception as error:
         db.session.rollback()
-        flash("Excel import failed: " + str(e))
+        flash("Excel import failed: " + str(error))
 
     return redirect(url_for("admin"))
 
@@ -483,38 +580,47 @@ def import_test():
         )
 
         url = request.form.get("url", "").strip()
-        qs = import_url(url)
+        questions = import_url(url)
 
-        t = Test(title=title, source_url=url)
-        db.session.add(t)
+        test = Test(
+            title=title,
+            source_url=url,
+            published=True
+        )
+
+        db.session.add(test)
         db.session.flush()
 
-        for i, q in enumerate(qs, 1):
+        for number, question in enumerate(questions, 1):
             db.session.add(
                 Question(
-                    test_id=t.id,
-                    number=i,
-                    text=q["q"],
+                    test_id=test.id,
+                    number=number,
+                    text=question["q"],
                     options_json=json.dumps(
-                        q["opts"],
+                        question["opts"],
                         ensure_ascii=False
                     ),
-                    correct_index=q["idx"],
-                    section=q["section"]
+                    correct_index=question["idx"],
+                    section=question["section"]
                 )
             )
 
         db.session.commit()
 
-        flash(
-            f'{len(qs)} questions imported; '
-            f'answer keys found: '
-            f'{sum(q["idx"] is not None for q in qs)}'
+        answer_count = sum(
+            q["idx"] is not None for q in questions
         )
 
-    except Exception as e:
+        flash(
+            f'{len(questions)} questions imported. '
+            f'Answer keys found: {answer_count}. '
+            f'Missing answers can be added later.'
+        )
+
+    except Exception as error:
         db.session.rollback()
-        flash("Import failed: " + str(e))
+        flash("Import failed: " + str(error))
 
     return redirect(url_for("admin"))
 
@@ -526,52 +632,55 @@ def import_json():
 
     try:
         data = json.loads(request.form["data"])
-        qs = data if isinstance(data, list) else data["questions"]
+        questions = (
+            data if isinstance(data, list)
+            else data["questions"]
+        )
 
-        t = Test(title=request.form["title"].strip())
-        db.session.add(t)
+        if not questions:
+            raise ValueError("JSON mein questions nahi mile.")
+
+        test = Test(
+            title=request.form.get("title", "").strip() or "JSON Test"
+        )
+
+        db.session.add(test)
         db.session.flush()
 
-        for i, q in enumerate(qs, 1):
-            opts = q["options"]
-            ans = q.get(
-                "correct_index",
-                q.get("answer")
+        for number, question in enumerate(questions, 1):
+            options = question["options"]
+
+            if not isinstance(options, list) or len(options) < 2:
+                raise ValueError("Invalid options in question " + str(number))
+
+            answer = normalize_answer(
+                question.get(
+                    "correct_index",
+                    question.get("answer")
+                ),
+                options
             )
-
-            if (
-                isinstance(ans, str)
-                and len(ans) == 1
-                and ans.upper() in "ABCDE"
-            ):
-                ans = ord(ans.upper()) - 65
-
-            if ans is not None:
-                ans = int(ans)
-
-            if ans is not None and not 0 <= ans < len(opts):
-                ans = None
 
             db.session.add(
                 Question(
-                    test_id=t.id,
-                    number=i,
-                    text=q["question"],
+                    test_id=test.id,
+                    number=number,
+                    text=question["question"],
                     options_json=json.dumps(
-                        opts,
+                        options,
                         ensure_ascii=False
                     ),
-                    correct_index=ans,
-                    section=q.get("section", "General")
+                    correct_index=answer,
+                    section=question.get("section", "General")
                 )
             )
 
         db.session.commit()
-        flash("JSON import complete")
+        flash(f"{len(questions)} questions JSON se import ho gaye.")
 
-    except Exception as e:
+    except Exception as error:
         db.session.rollback()
-        flash("JSON import failed: " + str(e))
+        flash("JSON import failed: " + str(error))
 
     return redirect(url_for("admin"))
 
@@ -584,7 +693,7 @@ def logout():
 
 @app.route("/test/<int:tid>", methods=["GET", "POST"])
 def start(tid):
-    t = Test.query.get_or_404(tid)
+    test = Test.query.get_or_404(tid)
 
     if request.method == "POST":
         name = request.form.get("name", "").strip()
@@ -593,65 +702,67 @@ def start(tid):
             flash("Name required")
             return redirect(url_for("start", tid=tid))
 
-        a = Attempt(
+        attempt = Attempt(
             test_id=tid,
             student_name=name
         )
 
-        db.session.add(a)
+        db.session.add(attempt)
         db.session.commit()
 
-        session["attempt_id"] = a.id
+        session["attempt_id"] = attempt.id
 
-        return redirect(url_for("paper", aid=a.id))
+        return redirect(url_for("paper", aid=attempt.id))
 
-    return render_template("start.html", test=t)
+    return render_template("start.html", test=test)
 
 
 @app.route("/attempt/<int:aid>", methods=["GET", "POST"])
 def paper(aid):
-    a = Attempt.query.get_or_404(aid)
+    attempt = Attempt.query.get_or_404(aid)
 
     if session.get("attempt_id") != aid and not is_admin():
         abort(403)
 
-    qs = (
+    questions = (
         Question.query
-        .filter_by(test_id=a.test_id)
+        .filter_by(test_id=attempt.test_id)
         .order_by(Question.number)
         .all()
     )
 
     if request.method == "POST":
-        ans = {}
+        answers = {}
 
-        for q in qs:
-            v = request.form.get("q" + str(q.id))
+        for question in questions:
+            value = request.form.get("q" + str(question.id))
 
             if (
-                v is not None
-                and v.isdigit()
-                and 0 <= int(v) < len(q.options)
+                value is not None
+                and value.isdigit()
+                and 0 <= int(value) < len(question.options)
             ):
-                ans[str(q.id)] = int(v)
+                answers[str(question.id)] = int(value)
 
-        a.answers_json = json.dumps(ans)
-        a.correct = 0
-        a.incorrect = 0
-        a.skipped = 0
+        attempt.answers_json = json.dumps(answers)
+        attempt.correct = 0
+        attempt.incorrect = 0
+        attempt.skipped = 0
 
-        for q in qs:
-            v = ans.get(str(q.id))
+        for question in questions:
+            value = answers.get(str(question.id))
 
-            if v is None:
-                a.skipped += 1
-            elif q.correct_index is not None and v == q.correct_index:
-                a.correct += 1
-            elif q.correct_index is not None:
-                a.incorrect += 1
+            if value is None:
+                attempt.skipped += 1
+            elif question.correct_index is None:
+                continue
+            elif value == question.correct_index:
+                attempt.correct += 1
+            else:
+                attempt.incorrect += 1
 
-        if all(q.correct_index is not None for q in qs):
-            a.score = a.correct * 4 - a.incorrect
+        if all(q.correct_index is not None for q in questions):
+            attempt.score = attempt.correct * 4 - attempt.incorrect
 
         db.session.commit()
 
@@ -659,34 +770,34 @@ def paper(aid):
 
     return render_template(
         "paper.html",
-        a=a,
-        qs=qs
+        a=attempt,
+        qs=questions
     )
 
 
 @app.route("/result/<int:aid>")
 def result(aid):
-    a = Attempt.query.get_or_404(aid)
+    attempt = Attempt.query.get_or_404(aid)
 
     if session.get("attempt_id") != aid and not is_admin():
         abort(403)
 
-    qs = (
+    questions = (
         Question.query
-        .filter_by(test_id=a.test_id)
+        .filter_by(test_id=attempt.test_id)
         .order_by(Question.number)
         .all()
     )
 
-    ans = json.loads(a.answers_json or "{}")
+    answers = json.loads(attempt.answers_json or "{}")
 
     return render_template(
         "result.html",
-        a=a,
-        qs=qs,
-        ans=ans,
+        a=attempt,
+        qs=questions,
+        ans=answers,
         complete=all(
-            q.correct_index is not None for q in qs
+            q.correct_index is not None for q in questions
         )
     )
 
