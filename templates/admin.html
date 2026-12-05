@@ -1,129 +1,306 @@
+
 {% extends "base.html" %}
 {% block body %}
 
-<h1>Admin Dashboard</h1>
+<style>
+.exam-wrap{max-width:1100px;margin:auto}
+.exam-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;padding:15px;background:#171717;color:white;border-radius:12px;margin-bottom:15px}
+.timer{font-size:24px;font-weight:bold;color:#ffd166}
+.exam-layout{display:grid;grid-template-columns:1fr 280px;gap:15px}
+.exam-card,.palette{background:var(--card-bg,#fff);color:var(--text-color,#222);border:1px solid #ddd;border-radius:12px;padding:16px}
+.question-content{margin:20px 0;font-size:17px;overflow-wrap:anywhere}
+.question-content img,.opt img{max-width:100%;height:auto}
+.opt{display:block;padding:13px;margin:10px 0;border:1px solid #ccc;border-radius:9px;cursor:pointer}
+.opt.selected{border:2px solid #2684ff;background:#eaf3ff}
+.exam-buttons{display:flex;flex-wrap:wrap;gap:8px;margin-top:20px}
+.exam-buttons button{padding:11px 14px;border:0;border-radius:8px;cursor:pointer;font-weight:bold}
+.primary{background:#16834a;color:white}
+.secondary{background:#e5e7eb;color:#222}
+.review{background:#8b5cf6;color:white}
+.palette-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:7px;margin-top:12px}
+.pq{padding:10px 4px;border:0;border-radius:7px;background:#ddd;cursor:pointer}
+.pq.answered{background:#16a34a;color:white}
+.pq.reviewing{background:#8b5cf6;color:white}
+.pq.both{background:#7c3aed;color:white}
+.pq.current{outline:3px solid #2684ff}
+.status{font-size:12px;margin-top:12px;line-height:2}
+@media(max-width:700px){.exam-layout{grid-template-columns:1fr}}
+</style>
 
-<form method="post" action="/admin/logout">
-    <button class="secondary">Logout</button>
-</form>
+<div class="exam-wrap">
 
-<article>
-    <h2>Create New Test</h2>
-    <form method="post" action="/admin/create">
-        <label>Test title</label>
-        <input name="title" placeholder="AITS-2 / NEET Mock Test" required>
-        <button>Create Test</button>
-    </form>
-</article>
+    <div class="exam-head">
+        <div>
+            <strong>{{ a.test.title }}</strong>
+            <div>{{ a.student_name }}</div>
+        </div>
+        <div>
+            <small>TIME REMAINING</small>
+            <div class="timer" id="timer">03:00:00</div>
+        </div>
+    </div>
 
-<article>
-    <h2>Import from source URL</h2>
-    <form method="post" action="/admin/import">
-        <label>Test title</label>
-        <input name="title" placeholder="AITS-2">
+    <div class="exam-layout">
 
-        <label>Test URL</label>
-        <input type="url" name="url" required>
+        <div class="exam-card">
+            <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                <strong id="question-count"></strong>
+                <span id="section-name"></span>
+            </div>
 
-        <button>Import Test</button>
-    </form>
+            <div id="question-area"></div>
 
-    <p class="muted">
-        Sirf public page par available structured questions import honge.
-        Private APIs ya login restrictions bypass nahi honge.
-    </p>
-</article>
+            <div class="exam-buttons">
+                <button type="button" class="secondary" onclick="previousQuestion()">Previous</button>
+                <button type="button" class="review" onclick="toggleReview()">Mark for Review</button>
+                <button type="button" class="secondary" onclick="clearAnswer()">Clear Response</button>
+                <button type="button" class="primary" onclick="saveNext()">Save & Next</button>
+            </div>
 
-<article>
-    <h2>Import JSON</h2>
+            <p id="save-status" style="font-size:12px;color:green;margin-top:12px">
+                Answers automatically save.
+            </p>
+        </div>
 
-    <form method="post" action="/admin/json">
-        <label>Title</label>
-        <input name="title" required>
+        <div class="palette">
+            <strong>Question Palette</strong>
 
-        <label>JSON data</label>
-        <textarea name="data" rows="7"
-        placeholder='{"questions":[{"question":"Question text","options":["A","B","C","D"],"correct_index":2,"section":"Physics"}]}'
-        required></textarea>
+            <div class="status">
+                <span style="color:#16a34a">● Answered</span><br>
+                <span style="color:#777">● Not Answered</span><br>
+                <span style="color:#8b5cf6">● Marked for Review</span>
+            </div>
 
-        <button>Import JSON</button>
-    </form>
-</article>
+            <div class="palette-grid" id="palette"></div>
 
-<h2>Existing Tests & Question Builder</h2>
+            <hr>
 
-{% for t in tests %}
+            <div style="font-size:13px;line-height:2">
+                Total: <b id="total-count"></b><br>
+                Answered: <b id="answered-count">0</b><br>
+                Not Answered: <b id="unanswered-count">0</b><br>
+                Marked: <b id="marked-count">0</b>
+            </div>
 
-<article>
-    <h3>{{t.title}}</h3>
+            <button type="button" class="primary"
+                    style="width:100%;margin-top:18px"
+                    onclick="submitTest()">
+                Submit Test
+            </button>
+        </div>
 
-    <p class="muted">
-        {{t.questions|length}} questions
-    </p>
+    </div>
+</div>
 
-    <h4>Add Question Manually</h4>
-
-    <form method="post"
-    action="/admin/test/{{t.id}}/question">
-
-        <label>Question</label>
-        <textarea name="question" rows="3" required></textarea>
-
-        <label>Option A</label>
-        <input name="option_a" required>
-
-        <label>Option B</label>
-        <input name="option_b" required>
-
-        <label>Option C</label>
-        <input name="option_c" required>
-
-        <label>Option D</label>
-        <input name="option_d" required>
-
-        <label>Correct answer</label>
-
-        <select name="answer" required>
-            <option value="">Select</option>
-            <option>A</option>
-            <option>B</option>
-            <option>C</option>
-            <option>D</option>
-        </select>
-
-        <label>Subject / Section</label>
-        <input name="section"
-        placeholder="Physics / Chemistry / Biology">
-
-        <button>Add Question</button>
-    </form>
-
-    <h4>Import Excel (.xlsx)</h4>
-
-    <p class="muted">
-        Headers: question, option_a, option_b, option_c,
-        option_d, answer. Optional: section.
-        Answer A/B/C/D ya 1/2/3/4 ho sakta hai.
-    </p>
-
-    <form method="post"
-    enctype="multipart/form-data"
-    action="/admin/test/{{t.id}}/excel">
-
-        <input type="file"
-        name="file"
-        accept=".xlsx"
-        required>
-
-        <button>Upload Excel</button>
-    </form>
-
-</article>
-
-{% else %}
-
-<p>No tests created yet.</p>
-
+<script>
+const questions = [
+{% for q in qs %}
+{
+    id: {{ q.id }},
+    number: {{ loop.index }},
+    section: {{ q.section|tojson }},
+    text: {{ q.text|tojson }},
+    options: {{ q.options|tojson }}
+}{% if not loop.last %},{% endif %}
 {% endfor %}
+];
+
+let answers = {{ saved_answers|tojson }};
+let marked = {{ marked|tojson }};
+let current = 0;
+let remaining = {{ remaining|int }};
+let saving = false;
+let submitting = false;
+
+const area = document.getElementById("question-area");
+const palette = document.getElementById("palette");
+
+function render(){
+    const q = questions[current];
+
+    document.getElementById("question-count").textContent =
+        `Question ${current+1} of ${questions.length}`;
+
+    document.getElementById("section-name").textContent = q.section;
+
+    let html = `<div class="question-content">${q.text}</div><div>`;
+
+    q.options.forEach((op,i)=>{
+        const selected = Number(answers[q.id]) === i;
+
+        html += `
+        <label class="opt ${selected ? "selected" : ""}">
+            <input type="radio" name="answer" value="${i}"
+                ${selected ? "checked" : ""}
+                onchange="selectAnswer(${i})">
+            <b>${"ABCD"[i] || (i+1)}.</b> ${op}
+        </label>`;
+    });
+
+    html += "</div>";
+    area.innerHTML = html;
+    renderPalette();
+}
+
+function renderPalette(){
+    palette.innerHTML = "";
+
+    questions.forEach((q,i)=>{
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "pq";
+
+        const answered = answers[q.id] !== undefined;
+        const review = marked.includes(String(q.id));
+
+        if(answered && review) btn.classList.add("both");
+        else if(answered) btn.classList.add("answered");
+        else if(review) btn.classList.add("reviewing");
+
+        if(i===current) btn.classList.add("current");
+
+        btn.textContent = i+1;
+        btn.onclick = ()=>{current=i;render();};
+
+        palette.appendChild(btn);
+    });
+
+    const count = questions.filter(q=>answers[q.id]!==undefined).length;
+
+    document.getElementById("total-count").textContent=questions.length;
+    document.getElementById("answered-count").textContent=count;
+    document.getElementById("unanswered-count").textContent=questions.length-count;
+    document.getElementById("marked-count").textContent=marked.length;
+}
+
+function selectAnswer(value){
+    answers[questions[current].id]=value;
+    render();
+    saveData();
+}
+
+async function saveData(){
+    if(saving || submitting) return;
+
+    saving=true;
+
+    try{
+        const response=await fetch(
+            `/attempt/{{ a.id }}/save`,
+            {
+                method:"POST",
+                headers:{"Content-Type":"application/json"},
+                body:JSON.stringify({answers,marked})
+            }
+        );
+
+        const data=await response.json();
+
+        if(!data.ok){
+            document.getElementById("save-status").textContent=
+                "Save failed. Check connection.";
+        }else{
+            document.getElementById("save-status").textContent=
+                "All answers saved.";
+        }
+    }catch(e){
+        document.getElementById("save-status").textContent=
+            "Connection issue. Retrying...";
+    }
+
+    saving=false;
+}
+
+function previousQuestion(){
+    if(current>0){
+        current--;
+        render();
+    }
+}
+
+async function saveNext(){
+    await saveData();
+
+    if(current<questions.length-1){
+        current++;
+        render();
+    }
+}
+
+function clearAnswer(){
+    delete answers[questions[current].id];
+    render();
+    saveData();
+}
+
+function toggleReview(){
+    const id=String(questions[current].id);
+
+    if(marked.includes(id)){
+        marked=marked.filter(x=>x!==id);
+    }else{
+        marked.push(id);
+    }
+
+    render();
+    saveData();
+}
+
+async function submitTest(auto=false){
+    if(submitting) return;
+
+    if(!auto && !confirm("Are you sure you want to submit the test?")){
+        return;
+    }
+
+    submitting=true;
+
+    try{
+        const response=await fetch(
+            `/attempt/{{ a.id }}/submit`,
+            {
+                method:"POST",
+                headers:{"Content-Type":"application/json"},
+                body:JSON.stringify({answers,marked})
+            }
+        );
+
+        if(response.redirected){
+            window.location.href=response.url;
+        }else if(response.ok){
+            window.location.href="/result/{{ a.id }}";
+        }else{
+            submitting=false;
+            alert("Submit failed. Please try again.");
+        }
+    }catch(e){
+        submitting=false;
+        alert("Network issue. Please try again.");
+    }
+}
+
+function updateTimer(){
+    if(remaining<=0){
+        document.getElementById("timer").textContent="00:00:00";
+        submitTest(true);
+        return;
+    }
+
+    const h=Math.floor(remaining/3600);
+    const m=Math.floor((remaining%3600)/60);
+    const s=remaining%60;
+
+    document.getElementById("timer").textContent=
+        [h,m,s].map(x=>String(x).padStart(2,"0")).join(":");
+
+    remaining--;
+}
+
+render();
+updateTimer();
+
+setInterval(updateTimer,1000);
+setInterval(saveData,10000);
+</script>
 
 {% endblock %}
