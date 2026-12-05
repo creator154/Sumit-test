@@ -1,1 +1,129 @@
-{% extends "base.html" %}{% block body %}<h1>Admin Dashboard</h1><form method="post" action="/admin/logout"><button class="secondary">Logout</button></form><article><h2>Import from source URL</h2><form method="post" action="/admin/import"><label>Test title</label><input name="title" placeholder="AITS-2"><label>Test URL</label><input type="url" name="url" required><button>Import Test</button></form><p class="muted">Only structured data exposed in the public page is read. Private APIs/login restrictions are not bypassed. Answer key imports only if included in public data.</p></article><article><h2>Import JSON fallback</h2><form method="post" action="/admin/json"><label>Title</label><input name="title" required><label>JSON</label><textarea name="data" rows="7" placeholder='{"questions":[{"question":"Q text","options":["A","B","C","D"],"correct_index":2,"section":"Physics"}]}' required></textarea><button>Import JSON</button></form></article><h2>Existing Tests</h2>{% for t in tests %}<article><b>{{t.title}}</b> — {{t.questions|length}} questions</article>{% endfor %}{% endblock %}
+{% extends "base.html" %}
+{% block body %}
+
+<h1>Admin Dashboard</h1>
+
+<form method="post" action="/admin/logout">
+    <button class="secondary">Logout</button>
+</form>
+
+<article>
+    <h2>Create New Test</h2>
+    <form method="post" action="/admin/create">
+        <label>Test title</label>
+        <input name="title" placeholder="AITS-2 / NEET Mock Test" required>
+        <button>Create Test</button>
+    </form>
+</article>
+
+<article>
+    <h2>Import from source URL</h2>
+    <form method="post" action="/admin/import">
+        <label>Test title</label>
+        <input name="title" placeholder="AITS-2">
+
+        <label>Test URL</label>
+        <input type="url" name="url" required>
+
+        <button>Import Test</button>
+    </form>
+
+    <p class="muted">
+        Sirf public page par available structured questions import honge.
+        Private APIs ya login restrictions bypass nahi honge.
+    </p>
+</article>
+
+<article>
+    <h2>Import JSON</h2>
+
+    <form method="post" action="/admin/json">
+        <label>Title</label>
+        <input name="title" required>
+
+        <label>JSON data</label>
+        <textarea name="data" rows="7"
+        placeholder='{"questions":[{"question":"Question text","options":["A","B","C","D"],"correct_index":2,"section":"Physics"}]}'
+        required></textarea>
+
+        <button>Import JSON</button>
+    </form>
+</article>
+
+<h2>Existing Tests & Question Builder</h2>
+
+{% for t in tests %}
+
+<article>
+    <h3>{{t.title}}</h3>
+
+    <p class="muted">
+        {{t.questions|length}} questions
+    </p>
+
+    <h4>Add Question Manually</h4>
+
+    <form method="post"
+    action="/admin/test/{{t.id}}/question">
+
+        <label>Question</label>
+        <textarea name="question" rows="3" required></textarea>
+
+        <label>Option A</label>
+        <input name="option_a" required>
+
+        <label>Option B</label>
+        <input name="option_b" required>
+
+        <label>Option C</label>
+        <input name="option_c" required>
+
+        <label>Option D</label>
+        <input name="option_d" required>
+
+        <label>Correct answer</label>
+
+        <select name="answer" required>
+            <option value="">Select</option>
+            <option>A</option>
+            <option>B</option>
+            <option>C</option>
+            <option>D</option>
+        </select>
+
+        <label>Subject / Section</label>
+        <input name="section"
+        placeholder="Physics / Chemistry / Biology">
+
+        <button>Add Question</button>
+    </form>
+
+    <h4>Import Excel (.xlsx)</h4>
+
+    <p class="muted">
+        Headers: question, option_a, option_b, option_c,
+        option_d, answer. Optional: section.
+        Answer A/B/C/D ya 1/2/3/4 ho sakta hai.
+    </p>
+
+    <form method="post"
+    enctype="multipart/form-data"
+    action="/admin/test/{{t.id}}/excel">
+
+        <input type="file"
+        name="file"
+        accept=".xlsx"
+        required>
+
+        <button>Upload Excel</button>
+    </form>
+
+</article>
+
+{% else %}
+
+<p>No tests created yet.</p>
+
+{% endfor %}
+
+{% endblock %}
