@@ -1,1 +1,134 @@
-{% extends "base.html" %}{% block body %}<article><small>TEST RESULT</small><h1>{{a.student_name}}</h1><h2>{{a.test.title}}</h2>{% if complete %}<div class="stats"><b>{{a.score}} / {{qs|length*4}} Score</b><b>{{a.correct}} Correct</b><b>{{a.incorrect}} Incorrect</b><b>{{a.skipped}} Skipped</b></div>{% else %}<p class="flash">Answer key incomplete. Final score pending until all correct answers are available.</p>{% endif %}</article><h2>Question Review</h2>{% for q in qs %}<article><small>Question {{loop.index}} · {{q.section}}</small><h3>{{q.text}}</h3>{% for op in q.options %}<p class="opt {% if q.correct_index==loop.index0 %}right{% elif ans.get(q.id|string)==loop.index0 and q.correct_index is not none %}wrong{% endif %}">{{'ABCD'[loop.index0] if loop.index0<4 else loop.index}}. {{op}} {% if q.correct_index==loop.index0 %}✓ Correct answer{% elif ans.get(q.id|string)==loop.index0 %}Your answer{% endif %}</p>{% endfor %}</article>{% endfor %}<a href="/">Home</a>{% endblock %}
+
+{% extends "base.html" %}
+{% block body %}
+
+<style>
+.question-review {
+    margin: 15px 0;
+    padding: 16px;
+    border-radius: 12px;
+    background: var(--card-bg, #fff);
+    color: var(--text-color, #222);
+    border: 1px solid #ddd;
+}
+
+.question-content {
+    margin: 15px 0;
+    overflow-wrap: anywhere;
+    line-height: 1.6;
+}
+
+.question-content img,
+.opt img {
+    max-width: 100%;
+    height: auto;
+    display: block;
+    margin: 10px auto;
+}
+
+.opt {
+    padding: 12px;
+    border: 1px solid #ddd;
+    border-radius: 8px;
+    margin: 8px 0;
+    overflow-wrap: anywhere;
+}
+
+.opt.right {
+    background: #dcfce7;
+    border-color: #16a34a;
+}
+
+.opt.wrong {
+    background: #fee2e2;
+    border-color: #dc2626;
+}
+
+.stats {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+    margin: 15px 0;
+}
+
+.stats b {
+    padding: 14px;
+    border: 1px solid #ddd;
+    border-radius: 8px;
+}
+
+@media(max-width:500px) {
+    .stats {
+        grid-template-columns: 1fr;
+    }
+}
+</style>
+
+<article>
+    <small>TEST RESULT</small>
+
+    <h1>{{ a.student_name }}</h1>
+    <h2>{{ a.test.title }}</h2>
+
+    {% if complete %}
+
+    <div class="stats">
+        <b>{{ a.score }} / {{ qs|length * 4 }} Score</b>
+        <b>{{ a.correct }} Correct</b>
+        <b>{{ a.incorrect }} Incorrect</b>
+        <b>{{ a.skipped }} Skipped</b>
+    </div>
+
+    {% else %}
+
+    <p class="flash">
+        Answer key incomplete. Final score pending until all correct answers are available.
+    </p>
+
+    {% endif %}
+</article>
+
+<h2>Question Review</h2>
+
+{% for q in qs %}
+
+<div class="question-review">
+
+    <small>
+        Question {{ loop.index }} · {{ q.section }}
+    </small>
+
+    <div class="question-content">
+        {{ q.text | safe }}
+    </div>
+
+    {% for op in q.options %}
+
+        <div class="opt
+            {% if q.correct_index == loop.index0 %}
+                right
+            {% elif ans.get(q.id|string) == loop.index0 and q.correct_index is not none %}
+                wrong
+            {% endif %}">
+
+            {{ 'ABCD'[loop.index0] if loop.index0 < 4 else loop.index }}.
+            {{ op | safe }}
+
+            {% if q.correct_index == loop.index0 %}
+                ✓ Correct Answer
+
+            {% elif ans.get(q.id|string) == loop.index0 %}
+                Your Answer
+            {% endif %}
+
+        </div>
+
+    {% endfor %}
+
+</div>
+
+{% endfor %}
+
+<a href="/">Home</a>
+
+{% endblock %}
