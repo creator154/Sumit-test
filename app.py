@@ -3,14 +3,16 @@ import os
 import re
 import json
 import secrets
+from datetime import datetime, timezone
 from io import BytesIO
 from urllib.parse import urlparse
 
 from flask import (
     Flask, render_template, request, redirect,
-    url_for, session, flash, abort
+    url_for, session, flash, abort, jsonify
 )
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import inspect, text
 import requests
 from bs4 import BeautifulSoup
 from openpyxl import load_workbook
@@ -20,7 +22,7 @@ app = Flask(__name__)
 
 secret_key = os.environ.get("SECRET_KEY")
 if not secret_key:
-    raise RuntimeError("Heroku Config Vars mein SECRET_KEY set karein.")
+    raise RuntimeError("SECRET_KEY Heroku Config Vars mein set karein.")
 
 app.secret_key = secret_key
 
@@ -33,6 +35,9 @@ elif uri.startswith("postgresql://"):
 
 app.config["SQLALCHEMY_DATABASE_URI"] = uri
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+    "pool_pre_ping": True
+}
 
 db = SQLAlchemy(app)
 
@@ -44,6 +49,8 @@ ALLOWED = {
     ).split(",")
     if x.strip()
 }
+
+EXAM_SECONDS = 3 * 60 * 60
 
 
 class Test(db.Model):
@@ -74,7 +81,10 @@ class Question(db.Model):
 
     @property
     def options(self):
-        return json.loads(self.options_json or "[]")
+        try:
+            return json.loads(self.options_json or "[]")
+        except Exception:
+            return []
 
 
 class Attempt(db.Model):
@@ -87,11 +97,19 @@ class Attempt(db.Model):
     incorrect = db.Column(db.Integer, default=0)
     skipped = db.Column(db.Integer, default=0)
 
+    started_at = db.Column(db.String(40))
+    marked_json = db.Column(db.Text, default="[]")
+    submitted = db.Column(db.Boolean, default=False)
+
     test = db.relationship("Test")
 
 
 def is_admin():
     return bool(session.get("admin"))
+
+
+def can_access_attempt(aid):
+    return session.get("attempt_id") == aid or is_admin()
 
 
 def normalize_answer(answer, options):
@@ -101,8 +119,6 @@ def normalize_answer(answer, options):
     if isinstance(answer, int):
         if 0 <= answer < len(options):
             return answer
-        if 1 <= answer <= len(options):
-            return answer - 1
         return None
 
     answer = str(answer).strip()
@@ -171,7 +187,6 @@ def parse_public_json(html):
         if "json" in script_type:
             add_json(raw)
 
-        # Public JavaScript variable assignments
         for match in re.finditer(r'=\s*([\{\[])', raw):
             start = match.start(1)
             opening = raw[start]
@@ -204,7 +219,6 @@ def parse_public_json(html):
                         add_json(raw[start:pos + 1])
                         break
 
-    # Public JSON data attributes
     for tag in soup.find_all(True):
         for key in (
             "data-props",
@@ -242,11 +256,7 @@ def parse_public_json(html):
             raw_options = next(
                 (
                     obj.get(k)
-                    for k in (
-                        "options",
-                        "choices",
-                        "answers"
-                    )
+                    for k in ("options", "choices")
                     if isinstance(obj.get(k), list)
                 ),
                 None
@@ -312,30 +322,117 @@ def import_url(url):
         or not parsed.hostname
         or parsed.hostname.lower() not in ALLOWED
     ):
-        raise ValueError(
-            "Only approved HTTPS source host is allowed."
-        )
+        raise ValueError("Only approved HTTPS source host is allowed.")
 
     response = requests.get(
         url,
         timeout=25,
+        allow_redirects=False,
         headers={
             "User-Agent": "Mozilla/5.0 SumitTestPortal/1.0",
             "Accept": "text/html,application/json"
         }
     )
 
+    if response.status_code in (301, 302, 303, 307, 308):
+        raise ValueError("Source redirect allowed nahi hai.")
+
     response.raise_for_status()
+
+    if len(response.content) > 10 * 1024 * 1024:
+        raise ValueError("Source page 10 MB se badi hai.")
 
     questions = parse_public_json(response.text)
 
     if not questions:
         raise ValueError(
-            "Page ke public HTML mein questions ka structured data "
-            "nahi mila. Authorized JSON/export required."
+            "Public HTML mein structured questions nahi mile. "
+            "Authorized JSON/export required."
         )
 
     return questions
+
+
+def attempt_remaining(attempt):
+    if not attempt.started_at:
+        attempt.started_at = datetime.now(timezone.utc).isoformat()
+        db.session.commit()
+
+    started = datetime.fromisoformat(attempt.started_at)
+    elapsed = (
+        datetime.now(timezone.utc) - started
+    ).total_seconds()
+
+    return max(0, EXAM_SECONDS - int(elapsed))
+
+
+def save_answer_data(attempt, data):
+    answers = data.get("answers", {})
+    marked = data.get("marked", [])
+
+    if not isinstance(answers, dict):
+        raise ValueError("Invalid answers")
+
+    if not isinstance(marked, list):
+        raise ValueError("Invalid review data")
+
+    questions = Question.query.filter_by(
+        test_id=attempt.test_id
+    ).all()
+
+    valid_ids = {str(q.id): q for q in questions}
+    clean_answers = {}
+
+    for qid, value in answers.items():
+        question = valid_ids.get(str(qid))
+
+        if (
+            question
+            and isinstance(value, int)
+            and not isinstance(value, bool)
+            and 0 <= value < len(question.options)
+        ):
+            clean_answers[str(qid)] = value
+
+    clean_marked = [
+        str(qid) for qid in marked
+        if str(qid) in valid_ids
+    ]
+
+    attempt.answers_json = json.dumps(clean_answers)
+    attempt.marked_json = json.dumps(clean_marked)
+
+
+def calculate_result(attempt):
+    questions = Question.query.filter_by(
+        test_id=attempt.test_id
+    ).all()
+
+    answers = json.loads(attempt.answers_json or "{}")
+
+    correct = 0
+    incorrect = 0
+    skipped = 0
+    ungraded = 0
+
+    for q in questions:
+        value = answers.get(str(q.id))
+
+        if value is None:
+            skipped += 1
+        elif q.correct_index is None:
+            ungraded += 1
+        elif value == q.correct_index:
+            correct += 1
+        else:
+            incorrect += 1
+
+    attempt.correct = correct
+    attempt.incorrect = incorrect
+    attempt.skipped = skipped
+    attempt.score = correct * 4 - incorrect
+
+    return ungraded
 
 
 @app.route("/")
@@ -512,8 +609,7 @@ def import_excel(tid):
 
         for row in rows:
             def value(key):
-                index = columns[key]
-                return str(row[index] or "").strip()
+                return str(row[columns[key]] or "").strip()
 
             question = value("question")
             options = [value("option_" + x) for x in "abcd"]
@@ -523,10 +619,10 @@ def import_excel(tid):
                 continue
 
             if any(not x for x in options):
-                raise ValueError("Excel options missing: " + question[:50])
+                raise ValueError("Excel options missing.")
 
             if answer not in ("A", "B", "C", "D", "1", "2", "3", "4"):
-                raise ValueError("Invalid answer: " + question[:50])
+                raise ValueError("Invalid answer.")
 
             index = (
                 ord(answer) - 65
@@ -534,11 +630,7 @@ def import_excel(tid):
                 else int(answer) - 1
             )
 
-            section = (
-                value("section")
-                if "section" in columns
-                else "General"
-            )
+            section = value("section") if "section" in columns else "General"
 
             number += 1
 
@@ -614,8 +706,7 @@ def import_test():
 
         flash(
             f'{len(questions)} questions imported. '
-            f'Answer keys found: {answer_count}. '
-            f'Missing answers can be added later.'
+            f'Answer keys found: {answer_count}.'
         )
 
     except Exception as error:
@@ -632,10 +723,7 @@ def import_json():
 
     try:
         data = json.loads(request.form["data"])
-        questions = (
-            data if isinstance(data, list)
-            else data["questions"]
-        )
+        questions = data if isinstance(data, list) else data["questions"]
 
         if not questions:
             raise ValueError("JSON mein questions nahi mile.")
@@ -648,9 +736,9 @@ def import_json():
         db.session.flush()
 
         for number, question in enumerate(questions, 1):
-            options = question["options"]
+            options = extract_options(question.get("options"))
 
-            if not isinstance(options, list) or len(options) < 2:
+            if len(options) < 2:
                 raise ValueError("Invalid options in question " + str(number))
 
             answer = normalize_answer(
@@ -666,10 +754,7 @@ def import_json():
                     test_id=test.id,
                     number=number,
                     text=question["question"],
-                    options_json=json.dumps(
-                        options,
-                        ensure_ascii=False
-                    ),
+                    options_json=json.dumps(options, ensure_ascii=False),
                     correct_index=answer,
                     section=question.get("section", "General")
                 )
@@ -704,7 +789,10 @@ def start(tid):
 
         attempt = Attempt(
             test_id=tid,
-            student_name=name
+            student_name=name,
+            answers_json="{}",
+            marked_json="[]",
+            started_at=datetime.now(timezone.utc).isoformat()
         )
 
         db.session.add(attempt)
@@ -717,12 +805,20 @@ def start(tid):
     return render_template("start.html", test=test)
 
 
-@app.route("/attempt/<int:aid>", methods=["GET", "POST"])
+@app.route("/attempt/<int:aid>", methods=["GET"])
 def paper(aid):
     attempt = Attempt.query.get_or_404(aid)
 
-    if session.get("attempt_id") != aid and not is_admin():
+    if not can_access_attempt(aid):
         abort(403)
+
+    if attempt.submitted:
+        return redirect(url_for("result", aid=aid))
+
+    remaining = attempt_remaining(attempt)
+
+    if remaining <= 0:
+        return redirect(url_for("submit_attempt", aid=aid))
 
     questions = (
         Question.query
@@ -731,55 +827,73 @@ def paper(aid):
         .all()
     )
 
-    if request.method == "POST":
-        answers = {}
-
-        for question in questions:
-            value = request.form.get("q" + str(question.id))
-
-            if (
-                value is not None
-                and value.isdigit()
-                and 0 <= int(value) < len(question.options)
-            ):
-                answers[str(question.id)] = int(value)
-
-        attempt.answers_json = json.dumps(answers)
-        attempt.correct = 0
-        attempt.incorrect = 0
-        attempt.skipped = 0
-
-        for question in questions:
-            value = answers.get(str(question.id))
-
-            if value is None:
-                attempt.skipped += 1
-            elif question.correct_index is None:
-                continue
-            elif value == question.correct_index:
-                attempt.correct += 1
-            else:
-                attempt.incorrect += 1
-
-        if all(q.correct_index is not None for q in questions):
-            attempt.score = attempt.correct * 4 - attempt.incorrect
-
-        db.session.commit()
-
-        return redirect(url_for("result", aid=aid))
-
     return render_template(
         "paper.html",
         a=attempt,
-        qs=questions
+        qs=questions,
+        saved_answers=json.loads(attempt.answers_json or "{}"),
+        marked=json.loads(attempt.marked_json or "[]"),
+        remaining=remaining
     )
+
+
+@app.post("/attempt/<int:aid>/save")
+def save_attempt(aid):
+    attempt = Attempt.query.get_or_404(aid)
+
+    if not can_access_attempt(aid):
+        abort(403)
+
+    if attempt.submitted or attempt_remaining(attempt) <= 0:
+        return jsonify({"ok": False, "expired": True}), 400
+
+    data = request.get_json(silent=True) or {}
+
+    try:
+        save_answer_data(attempt, data)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return jsonify({"ok": False}), 400
+
+    return jsonify({
+        "ok": True,
+        "remaining": attempt_remaining(attempt)
+    })
+
+
+@app.post("/attempt/<int:aid>/submit")
+def submit_attempt(aid):
+    attempt = Attempt.query.get_or_404(aid)
+
+    if not can_access_attempt(aid):
+        abort(403)
+
+    if attempt.submitted:
+        return redirect(url_for("result", aid=aid))
+
+    data = request.get_json(silent=True) or {}
+
+    try:
+        if data:
+            save_answer_data(attempt, data)
+
+        calculate_result(attempt)
+        attempt.submitted = True
+        db.session.commit()
+
+    except Exception:
+        db.session.rollback()
+        return jsonify({"ok": False}), 400
+
+    return redirect(url_for("result", aid=aid))
 
 
 @app.route("/result/<int:aid>")
 def result(aid):
     attempt = Attempt.query.get_or_404(aid)
 
-    if session.get("attempt_id") != aid and not is_admin():
+    if not can_access_attempt(aid):
         abort(403)
 
     questions = (
@@ -809,3 +923,25 @@ def health():
 
 with app.app_context():
     db.create_all()
+
+    inspector = inspect(db.engine)
+    columns = {
+        c["name"]
+        for c in inspector.get_columns("attempt")
+    }
+
+    migrations = {
+        "started_at": "VARCHAR(40)",
+        "marked_json": "TEXT DEFAULT '[]'",
+        "submitted": "BOOLEAN DEFAULT FALSE"
+    }
+
+    for name, definition in migrations.items():
+        if name not in columns:
+            db.session.execute(
+                text(
+                    f"ALTER TABLE attempt ADD COLUMN {name} {definition}"
+                )
+            )
+
+    db.session.commit()
