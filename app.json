@@ -1,0 +1,23 @@
+{
+  "name": "sumit-test-portal",
+  "description": "Admin-managed test portal",
+  "stack": "heroku-24",
+  "env": {
+    "SECRET_KEY": {
+      "description": "Random secret",
+      "generator": "secret"
+    },
+    "ADMIN_PASSWORD": {
+      "description": "Set a strong admin password",
+      "required": true
+    },
+    "SOURCE_ALLOWED_HOSTS": {
+      "value": "quizard-beta-v1-o-a0a22711dc92.herokuapp.com"
+    }
+  },
+  "addons": [
+    {
+      "plan": "heroku-postgresql:essential-0"
+    }
+  ]
+}
