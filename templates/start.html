@@ -1,0 +1,1 @@
+{% extends "base.html" %}{% block body %}<article class="narrow"><h1>{{test.title}}</h1><p>{{test.questions|length}} Questions</p><form method="post"><label>Your name</label><input name="name" required maxlength="100"><button>Start Test</button></form></article>{% endblock %}
